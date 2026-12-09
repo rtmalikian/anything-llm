@@ -521,6 +521,61 @@ async function processTable(tableElement, docx, log, theme = null) {
 }
 
 /**
+ * Block-level tags that htmlToDocxElements renders as their own paragraphs.
+ * Inside a list item these must stay separate blocks instead of being
+ * flattened into the item's single paragraph.
+ */
+const LIST_BLOCK_TAGS = new Set([
+  "p",
+  "pre",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "blockquote",
+  "hr",
+  "table",
+]);
+
+/**
+ * Renders a fenced code block the way a top-level <pre> renders: one shaded
+ * monospace paragraph per line, plus an empty spacer paragraph after it.
+ * @param {string} codeText - The code block text
+ * @param {Object} docx - The docx library
+ * @param {Function} createParagraph - Paragraph factory (defaults to plain)
+ * @returns {Array} Array of docx Paragraphs
+ */
+function codeBlockParagraphs(
+  codeText,
+  docx,
+  createParagraph = (options) => new docx.Paragraph(options)
+) {
+  const { Paragraph, TextRun } = docx;
+  const paragraphs = [];
+
+  for (const line of codeText.split("\n")) {
+    paragraphs.push(
+      createParagraph({
+        children: [
+          new TextRun({
+            text: line || " ",
+            font: DOCUMENT_STYLES.fonts.mono,
+            size: 20,
+          }),
+        ],
+        shading: { fill: "F5F5F5" },
+        spacing: { before: 0, after: 0 },
+      })
+    );
+  }
+  // Spacer after the block, as for top-level <pre>; never numbered.
+  paragraphs.push(new Paragraph({ children: [], spacing: { after: 200 } }));
+  return paragraphs;
+}
+
+/**
  * Processes a list element (ul/ol) into docx paragraphs.
  * @param {Element} listElement - The list DOM element
  * @param {Object} docx - The docx library
@@ -528,6 +583,8 @@ async function processTable(tableElement, docx, log, theme = null) {
  * @param {number} level - Nesting level
  * @param {Function} log - Logging function
  * @param {number} instance - Numbering instance shared by this list and its nested lists
+ * @param {Object} theme - Theme color configuration
+ * @param {Object} headingSizes - Heading level/size map from htmlToDocxElements
  * @returns {Promise<Array>} Array of docx Paragraphs
  */
 async function processList(
@@ -536,9 +593,12 @@ async function processList(
   isOrdered,
   level = 0,
   log,
-  instance = 0
+  instance = 0,
+  theme = null,
+  headingSizes = null
 ) {
-  const { Paragraph } = docx;
+  const { Paragraph, TextRun } = docx;
+  const colors = theme || DOCUMENT_STYLES.themes.neutral;
   const paragraphs = [];
   // Direct <li> children only; jsdom's `:scope > li` also matches nested items.
   const items = Array.from(listElement.children).filter(
@@ -546,53 +606,179 @@ async function processList(
   );
 
   for (const li of items) {
-    const inlineChildren = [];
-    const nestedLists = [];
+    // The first paragraph emitted for this item keeps the bullet/numbering;
+    // continuation blocks are plain paragraphs.
+    let firstParagraph = true;
+    const createParagraph = (options) => {
+      if (!firstParagraph) return new Paragraph(options);
+      firstParagraph = false;
+      return new Paragraph({
+        ...options,
+        bullet: isOrdered ? undefined : { level },
+        numbering: isOrdered
+          ? { reference: "default-numbering", level, instance }
+          : undefined,
+      });
+    };
+
+    // Split the item into segments — runs of inline content, block-level
+    // elements, and nested lists — in source order, so a <p> or <pre> inside
+    // an <li> becomes its own paragraph instead of being merged into the
+    // item's single line.
+    const segments = [];
+    let inline = [];
+    const flushInline = () => {
+      if (inline.length > 0) {
+        segments.push({ kind: "inline", children: inline });
+        inline = [];
+      }
+    };
 
     for (const child of li.childNodes) {
-      if (child.nodeType === 1) {
+      if (child.nodeType === 3) {
+        // Indentation whitespace between blocks carries no content.
+        if (!child.textContent.trim()) continue;
+        const wrapper = li.ownerDocument.createElement("span");
+        wrapper.textContent = child.textContent;
+        inline.push(...(await processInlineElements(wrapper, docx, {}, log)));
+      } else if (child.nodeType === 1) {
         const tagName = child.tagName.toLowerCase();
         if (tagName === "ul" || tagName === "ol") {
-          nestedLists.push({ element: child, ordered: tagName === "ol" });
+          flushInline();
+          segments.push({
+            element: child,
+            kind: "nested",
+            ordered: tagName === "ol",
+          });
+        } else if (LIST_BLOCK_TAGS.has(tagName)) {
+          flushInline();
+          segments.push({ element: child, kind: "block", tagName });
         } else {
           const wrapper = li.ownerDocument.createElement("span");
           wrapper.appendChild(child.cloneNode(true));
-          inlineChildren.push(
-            ...(await processInlineElements(wrapper, docx, {}, log))
-          );
+          inline.push(...(await processInlineElements(wrapper, docx, {}, log)));
         }
-      } else if (child.nodeType === 3 && child.textContent.trim()) {
-        const wrapper = li.ownerDocument.createElement("span");
-        wrapper.textContent = child.textContent;
-        inlineChildren.push(
-          ...(await processInlineElements(wrapper, docx, {}, log))
-        );
       }
     }
+    flushInline();
 
-    if (inlineChildren.length > 0) {
-      paragraphs.push(
-        new Paragraph({
-          children: inlineChildren,
-          bullet: isOrdered ? undefined : { level },
-          numbering: isOrdered
-            ? { reference: "default-numbering", level, instance }
-            : undefined,
-        })
-      );
-    }
+    for (const segment of segments) {
+      if (segment.kind === "nested") {
+        paragraphs.push(
+          ...(await processList(
+            segment.element,
+            docx,
+            segment.ordered,
+            level + 1,
+            log,
+            instance,
+            theme,
+            headingSizes
+          ))
+        );
+        continue;
+      }
 
-    for (const nested of nestedLists) {
-      paragraphs.push(
-        ...(await processList(
-          nested.element,
+      if (segment.kind === "inline") {
+        paragraphs.push(createParagraph({ children: segment.children }));
+        continue;
+      }
+
+      // Block-level child: its own paragraph(s), mirroring top-level rendering.
+      const child = segment.element;
+      const tagName = segment.tagName;
+
+      if (tagName === "p") {
+        // Whitespace-only paragraphs (e.g. from HTML indentation) are skipped.
+        if (!child.textContent.trim() && !child.querySelector("img, br"))
+          continue;
+        const inlineChildren = await processInlineElements(
+          child,
           docx,
-          nested.ordered,
-          level + 1,
-          log,
-          instance
-        ))
-      );
+          {},
+          log
+        );
+        if (inlineChildren.length > 0) {
+          paragraphs.push(
+            createParagraph({
+              children: inlineChildren,
+              spacing: { after: 200 },
+            })
+          );
+        }
+      } else if (tagName === "pre") {
+        const codeElement = child.querySelector("code");
+        const codeText = codeElement
+          ? codeElement.textContent
+          : child.textContent;
+        // An empty fence produces nothing: the item takes no bullet/number.
+        if (codeText.trim()) {
+          paragraphs.push(
+            ...codeBlockParagraphs(codeText, docx, createParagraph)
+          );
+        }
+      } else if (headingSizes?.[tagName]) {
+        if (!child.textContent.trim() && !child.querySelector("img, br"))
+          continue;
+        const { level: headingLevel, size } = headingSizes[tagName];
+        const inlineChildren = await processInlineElements(
+          child,
+          docx,
+          { size, bold: true, color: colors.heading },
+          log
+        );
+        paragraphs.push(
+          createParagraph({
+            children:
+              inlineChildren.length > 0
+                ? inlineChildren
+                : [
+                    new TextRun({
+                      text: child.textContent,
+                      bold: true,
+                      size,
+                      color: colors.heading,
+                    }),
+                  ],
+            heading: headingLevel,
+            spacing: { before: 240, after: 120 },
+          })
+        );
+      } else if (tagName === "blockquote") {
+        // Mirrors this tree's top-level blockquote rendering (a single
+        // paragraph); the upstream tip splits quotes into paragraphs via a
+        // quoteParagraphs helper this tree does not have.
+        const inlineChildren = await processInlineElements(
+          child,
+          docx,
+          { italics: true, color: "666666" },
+          log
+        );
+        paragraphs.push(
+          createParagraph({
+            children: inlineChildren,
+            indent: { left: 720 },
+            border: {
+              left: { style: "single", size: 24, color: colors.accent },
+            },
+            spacing: { before: 200, after: 200 },
+          })
+        );
+      } else if (tagName === "hr") {
+        paragraphs.push(
+          createParagraph({
+            children: [],
+            border: {
+              bottom: { style: "single", size: 6, color: colors.border },
+            },
+            spacing: { before: 200, after: 200 },
+          })
+        );
+      } else if (tagName === "table") {
+        paragraphs.push(await processTable(child, docx, log, colors));
+        // Spacer after the table, as for top-level tables; never numbered.
+        paragraphs.push(new Paragraph({ children: [] }));
+      }
     }
   }
 
@@ -681,7 +867,9 @@ async function htmlToDocxElements(html, libs, log, theme = null) {
             tagName === "ol",
             0,
             log,
-            listInstance
+            listInstance,
+            colors,
+            headingSizes
           ))
         );
       } else if (tagName === "table") {
@@ -709,24 +897,7 @@ async function htmlToDocxElements(html, libs, log, theme = null) {
         const codeText = codeElement
           ? codeElement.textContent
           : child.textContent;
-        const lines = codeText.split("\n");
-
-        for (const line of lines) {
-          elements.push(
-            new Paragraph({
-              children: [
-                new TextRun({
-                  text: line || " ",
-                  font: DOCUMENT_STYLES.fonts.mono,
-                  size: 20,
-                }),
-              ],
-              shading: { fill: "F5F5F5" },
-              spacing: { before: 0, after: 0 },
-            })
-          );
-        }
-        elements.push(new Paragraph({ children: [], spacing: { after: 200 } }));
+        elements.push(...codeBlockParagraphs(codeText, docx));
       } else if (tagName === "hr") {
         elements.push(
           new Paragraph({
